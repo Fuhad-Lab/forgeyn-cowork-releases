@@ -68,7 +68,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      DATABASE_URL: file:./db/custom.db
+      # ABSOLUTE path: prisma resolves relative `file:` paths against the
+      # schema dir (prisma/db/…) while the sqlite3 seed below writes against
+      # the process CWD — an absolute path keeps CLI, seed, and the dev
+      # server on ONE file (the proven ci-web.yml semantics).
+      DATABASE_URL: file:/home/runner/work/forgeyn-cowork-releases/forgeyn-cowork-releases/db/custom.db
     steps:
       - uses: actions/checkout@v4
         with:
@@ -107,10 +111,10 @@ jobs:
         run: bunx playwright test tests/web-gate.spec.ts
       - name: Fresh store for the first-run pass
         run: |
-          DATABASE_URL=file:./db/fresh.db bunx prisma db push --accept-data-loss
+          DATABASE_URL=file:/home/runner/work/forgeyn-cowork-releases/forgeyn-cowork-releases/db/fresh.db bunx prisma db push --accept-data-loss
       - name: First-run wizard tests (fresh database)
         run: |
-          DATABASE_URL=file:./db/fresh.db bunx playwright test tests/first-run.spec.ts
+          DATABASE_URL=file:/home/runner/work/forgeyn-cowork-releases/forgeyn-cowork-releases/db/fresh.db bunx playwright test tests/first-run.spec.ts
 
   build-tauri:
     name: Build + sign ${{ matrix.os }}
