@@ -68,11 +68,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      # ABSOLUTE path: prisma resolves relative `file:` paths against the
-      # schema dir (prisma/db/…) while the sqlite3 seed below writes against
-      # the process CWD — an absolute path keeps CLI, seed, and the dev
-      # server on ONE file (the proven ci-web.yml semantics).
-      DATABASE_URL: file:/home/runner/work/forgeyn-cowork-releases/forgeyn-cowork-releases/db/custom.db
+      # The web seat is CLOUD-backed (directive law 4: Frontend → Edge carrier
+      # → Forgeyn backend → Supabase PostgreSQL) — no local Prisma/SQLite
+      # store. The gate tests run against the DEPLOYED cloud with a test
+      # session minted by POST /api/dev/e2e-session (enabled only when
+      # E2E_TEST_AUTH=1 + E2E_TEST_TOKEN are present; the tests own that
+      # helper).
+      COWORK_EDGE_URL: https://phvqvypgzrdflbbwzyat.supabase.co/functions/v1/cowork-ops
+      COWORK_RELAY_KEY: ${{ secrets.COWORK_RELAY_KEY }}
+      E2E_TEST_TOKEN: ${{ secrets.E2E_TEST_TOKEN }}
+      E2E_TEST_AUTH: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,8 +89,6 @@ jobs:
           bun-version: latest
       - name: Install deps
         run: bun install --frozen-lockfile
-      - name: Prisma generate (client types BEFORE typecheck)
-        run: bunx prisma generate
       - name: TypeScript check (web app scope)
         run: bunx tsc --noEmit -p tsconfig.web.json
       - name: Lint
@@ -97,24 +100,12 @@ jobs:
             || { echo "::error::intelligence service has a syntax error"; exit 1; }
       - name: CLI lane typecheck (forgeyn command line)
         run: bunx tsc --noEmit -p apps/cli
-      - name: Prisma local store
-        run: |
-          mkdir -p db
-          bunx prisma db push --accept-data-loss
-      - name: Seed configured state (settings row; dots auto-seed at runtime)
-        run: |
-          DB_PATH="${DATABASE_URL#file:}"
-          sqlite3 "$DB_PATH" "CREATE TABLE IF NOT EXISTS cowork_settings (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL); INSERT OR IGNORE INTO cowork_settings VALUES (1, '{\"name\":\"Coworker\",\"paused\":false,\"researchAllowed\":true,\"memoryAllowed\":true,\"appsAllowed\":false,\"setupComplete\":true}');"
       - name: Playwright (chromium)
         run: bunx playwright install --with-deps chromium
-      - name: Web gate tests (configured workspace)
+      - name: Web gate tests (configured workspace, deployed cloud)
         run: bunx playwright test tests/web-gate.spec.ts
-      - name: Fresh store for the first-run pass
-        run: |
-          DATABASE_URL=file:/home/runner/work/forgeyn-cowork-releases/forgeyn-cowork-releases/db/fresh.db bunx prisma db push --accept-data-loss
-      - name: First-run wizard tests (fresh database)
-        run: |
-          DATABASE_URL=file:/home/runner/work/forgeyn-cowork-releases/forgeyn-cowork-releases/db/fresh.db bunx playwright test tests/first-run.spec.ts
+      - name: First-run wizard tests (fresh cloud user)
+        run: bunx playwright test tests/first-run.spec.ts
 
   build-tauri:
     name: Build + sign ${{ matrix.os }}
@@ -128,8 +119,6 @@ jobs:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    env:
-      DATABASE_URL: file:./db/custom.db
     steps:
       - uses: actions/checkout@v4
         with:
@@ -141,12 +130,6 @@ jobs:
           bun-version: latest
       - name: Install deps
         run: bun install --frozen-lockfile
-      - name: Prisma generate + store
-        shell: bash
-        run: |
-          bunx prisma generate
-          mkdir -p db
-          bunx prisma db push --accept-data-loss
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Rust cache
@@ -161,7 +144,6 @@ jobs:
       - name: Build the web lane (Next.js standalone)
         shell: bash
         run: |
-          bunx prisma generate
           bun run build
           mkdir -p web-lane/server
           cp -r .next/standalone/. web-lane/server/
