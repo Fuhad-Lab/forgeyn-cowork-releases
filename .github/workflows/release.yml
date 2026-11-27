@@ -1,0 +1,215 @@
+name: Desktop release (signed OTA)
+
+# Forgeyn Co-work release pipeline — hosted in the PUBLIC releases repository
+# (Fuhad-Lab/forgeyn-cowork-releases) per the owner's release-distribution
+# mandate (2026-11-27):
+#
+#   * This repository carries ONLY the product README and the release
+#     artifacts — the application source is proprietary and lives in the
+#     private Fuhad-Lab/forgeyn-cowork repository, pulled at build time with
+#     the SOURCE_PAT secret.
+#   * Desktop builds are DONE HERE (Windows + macOS matrix). Public
+#     repositories run GitHub-hosted standard runners without the private
+#     minutes cap — the exact economics the release lane needs.
+#   * Directive law 13 still binds: the WEB GATE (backend build, typecheck,
+#     lint, Python compile, CLI typecheck, Playwright browser tests on the
+#     SAME source ref) must be green before any desktop compilation. The
+#     gate is inlined below — it can never be bypassed.
+#   * Directive law 12 (OTA): installers + updater artifacts are signed with
+#     the minisign key whose private half lives ONLY in this repository's
+#     GitHub secrets (repo level + the `release` environment). The public
+#     half is pinned in the shipped tauri.conf.json.
+#
+# Triggers:
+#   * repository_dispatch `desktop-release` — sent by the private source
+#     repository's release-dispatch workflow on tag push (client_payload:
+#     {ref, sha}), or by an authorised operator via the GitHub API.
+#   * workflow_dispatch (input `ref`) — manual build of any source ref.
+#
+# The release starts as a DRAFT (never public until deliberately published —
+# publishing the draft is the act that flips the OTA channel live).
+
+on:
+  repository_dispatch:
+    types: [desktop-release]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Source ref (tag or branch) in Fuhad-Lab/forgeyn-cowork"
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  gate-backend:
+    name: Web gate — cloud backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Fuhad-Lab/forgeyn-cowork
+          token: ${{ secrets.SOURCE_PAT }}
+          ref: ${{ github.event.client_payload.ref || inputs.ref || 'main' }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Build the cloud backend
+        run: |
+          cd services/cloud-backend
+          bun install --frozen-lockfile
+          bun run build
+          test -f dist/index.cjs && echo "cloud backend built (dist/index.cjs)"
+
+  gate-web:
+    name: Web gate — app surface
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      DATABASE_URL: file:./db/custom.db
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Fuhad-Lab/forgeyn-cowork
+          token: ${{ secrets.SOURCE_PAT }}
+          ref: ${{ github.event.client_payload.ref || inputs.ref || 'main' }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install deps
+        run: bun install --frozen-lockfile
+      - name: Prisma generate (client types BEFORE typecheck)
+        run: bunx prisma generate
+      - name: TypeScript check (web app scope)
+        run: bunx tsc --noEmit -p tsconfig.web.json
+      - name: Lint
+        run: bun run lint
+      - name: Python service compile check
+        run: |
+          python3 -m compileall -q mini-services/intelligence/app \
+            && echo "intelligence service sources compile" \
+            || { echo "::error::intelligence service has a syntax error"; exit 1; }
+      - name: CLI lane typecheck (forgeyn command line)
+        run: bunx tsc --noEmit -p apps/cli
+      - name: Prisma local store
+        run: |
+          mkdir -p db
+          bunx prisma db push --accept-data-loss
+      - name: Seed configured state (settings row; dots auto-seed at runtime)
+        run: |
+          DB_PATH="${DATABASE_URL#file:}"
+          sqlite3 "$DB_PATH" "CREATE TABLE IF NOT EXISTS cowork_settings (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL); INSERT OR IGNORE INTO cowork_settings VALUES (1, '{\"name\":\"Coworker\",\"paused\":false,\"researchAllowed\":true,\"memoryAllowed\":true,\"appsAllowed\":false,\"setupComplete\":true}');"
+      - name: Playwright (chromium)
+        run: bunx playwright install --with-deps chromium
+      - name: Web gate tests (configured workspace)
+        run: bunx playwright test tests/web-gate.spec.ts
+      - name: Fresh store for the first-run pass
+        run: |
+          DATABASE_URL=file:./db/fresh.db bunx prisma db push --accept-data-loss
+      - name: First-run wizard tests (fresh database)
+        run: |
+          DATABASE_URL=file:./db/fresh.db bunx playwright test tests/first-run.spec.ts
+
+  build-tauri:
+    name: Build + sign ${{ matrix.os }}
+    needs: [gate-backend, gate-web]
+    permissions:
+      contents: write
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      DATABASE_URL: file:./db/custom.db
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Fuhad-Lab/forgeyn-cowork
+          token: ${{ secrets.SOURCE_PAT }}
+          ref: ${{ github.event.client_payload.ref || inputs.ref || 'main' }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install deps
+        run: bun install --frozen-lockfile
+      - name: Prisma generate + store
+        shell: bash
+        run: |
+          bunx prisma generate
+          mkdir -p db
+          bunx prisma db push --accept-data-loss
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+      # §10.1 — the BUNDLED WEB LANE (the Next.js local runtime): built as a
+      # standalone server, paired with the bundled Node.js runtime — users
+      # never install Node, packages, or run terminals. The Rust engine
+      # (service.rs::supervise_web_lane) spawns node server.js on 127.0.0.1:4310
+      # exactly like the Python intelligence service.
+      - name: Build the web lane (Next.js standalone)
+        shell: bash
+        run: |
+          bunx prisma generate
+          bun run build
+          mkdir -p web-lane/server
+          cp -r .next/standalone/. web-lane/server/
+          test -f web-lane/server/server.js && echo "web lane server.js present"
+      - name: Bundle the Node.js runtime (per OS)
+        shell: bash
+        run: |
+          NODE_VERSION="22.14.0"
+          mkdir -p web-lane/node
+          case "$(uname -s)" in
+            Darwin*)
+              curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-darwin-arm64.tar.gz" \
+                | tar -xz --strip-components=1 -C web-lane/node
+              test -x web-lane/node/bin/node && echo "node runtime (darwin-arm64) bundled"
+              ;;
+            MINGW*|MSYS*|CYGWIN*)
+              # Workspace-relative paths so Git Bash (curl/mv) and PowerShell
+              # (Expand-Archive — Git Bash ships no unzip) resolve the SAME
+              # files; both run with cwd = the checkout dir.
+              curl -fsSL -o node-tmp.zip "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-win-x64.zip"
+              powershell -NoProfile -Command "Expand-Archive -Path 'node-tmp.zip' -DestinationPath 'node-extract-tmp' -Force"
+              mv node-extract-tmp/node-v${NODE_VERSION}-win-x64/* web-lane/node/
+              rm -rf node-tmp.zip node-extract-tmp
+              test -f web-lane/node/node.exe && echo "node runtime (win-x64) bundled"
+              ;;
+            *)
+              echo "unsupported runner OS: $(uname -s)" && exit 1 ;;
+          esac
+      # §10.1 — the bundled Python runtime (interpreter + site-packages +
+      # app sources) is assembled BEFORE tauri-action so bundle.resources
+      # resolves and the signed installer ships the full application
+      # runtime: users never install Python, packages or run terminals.
+      - name: Bundle the Python intelligence runtime
+        shell: bash
+        run: bash mini-services/intelligence/build-bundle.sh
+      - name: Build + sign installers (OTA artifacts)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # tauri-action reads process.env.GITHUB_TOKEN directly
+          # (create-release.ts) — the token INPUT alone is not enough.
+          # Job-level `permissions: contents: write` scopes it to THIS
+          # repository (the public releases repo — where the Release lands).
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          projectPath: apps/desktop
+          tauriScript: bunx @tauri-apps/cli
+          tagName: v__VERSION__
+          releaseName: "Forgeyn Co-work v__VERSION__"
+          releaseBody: "Signed desktop build of the Forgeyn Co-work application. Source: Fuhad-Lab/forgeyn-cowork @ ${{ github.event.client_payload.ref || inputs.ref || 'main' }} (commit ${{ github.event.client_payload.sha || github.event.head_commit.id || 'workflow-dispatch' }}). Updates verify against the pinned minisign pubkey; the OTA channel (releases.forgeyn.com) serves the published release."
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
