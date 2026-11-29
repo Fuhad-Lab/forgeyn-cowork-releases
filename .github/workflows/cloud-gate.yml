@@ -1,0 +1,54 @@
+name: Cloud gate
+
+# The cloud data-path suite (cloud-gate.spec.ts) — persistence round-trips,
+# multi-tenant isolation, the AI lane's provider contract, the Studio OAuth
+# contract, session lifecycle. The private source repo's Actions minutes are
+# exhausted (its ci-web.yml cannot start), so the suite runs HERE on the
+# public releases repo's free runners — exactly like the release pipeline's
+# inline web gate: checkout the private source at the requested ref, start
+# the dev seat, and run the specs against the DEPLOYED cloud (Supabase Edge
+# carrier -> Forgeyn backend -> Supabase PostgreSQL) with the test session
+# minted through POST /api/dev/e2e-session (E2E_TEST_AUTH=1 +
+# E2E_TEST_TOKEN from this repo's secrets).
+#
+# Trigger: repository_dispatch `cloud-gate` (client_payload: {ref}) or
+# workflow_dispatch (input: ref).
+
+on:
+  repository_dispatch:
+    types: [cloud-gate]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Source ref (tag or branch) in Fuhad-Lab/forgeyn-cowork"
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  cloud-gate:
+    name: Cloud gate — data path (deployed cloud)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      COWORK_EDGE_URL: https://phvqvypgzrdflbbwzyat.supabase.co/functions/v1/cowork-ops
+      COWORK_RELAY_KEY: ${{ secrets.COWORK_RELAY_KEY }}
+      E2E_TEST_TOKEN: ${{ secrets.E2E_TEST_TOKEN }}
+      E2E_TEST_AUTH: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Fuhad-Lab/forgeyn-cowork
+          token: ${{ secrets.SOURCE_PAT }}
+          ref: ${{ github.event.client_payload.ref || inputs.ref || 'main' }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install deps
+        run: bun install --frozen-lockfile
+      - name: Playwright (chromium)
+        run: bunx playwright install --with-deps chromium
+      - name: Cloud gate tests (data path through the deployed cloud)
+        run: bunx playwright test tests/cloud-gate.spec.ts
